@@ -1,0 +1,826 @@
+#!/data/data/com.termux/files/usr/bin/python3
+VERSION = "1.2.9"
+UPDATE_URL = "https://githubusercontent.com"
+
+import sys, curses, py_compile, urllib.request, hashlib, json, os, random, re, socket, sqlite3, subprocess, threading, time, unicodedata
+from pathlib import Path
+
+APP_DIR = Path.home() / ".local/share/termux-music"
+MUSIC_DIR = Path("/sdcard/Music/TermuxPlayer")
+SCAN_DIR = Path("/sdcard/Music")
+DB_PATH = APP_DIR / "library.db"
+IPC_SOCK = f"/data/data/com.termux/files/usr/tmp/mpv-music-{os.getpid()}.sock"
+
+APP_DIR.mkdir(parents=True, exist_ok=True)
+MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+
+DEFAULTS = {
+    "auto_download": "1",
+    "search_source": "sc",
+    "yt_only_music": "1",
+    "quality": "best",
+    "seek_step": "5",
+    "shuffle": "0",
+    "eq_preset": "OFF",
+    "notify": "0",
+}
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    with conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS tracks (id TEXT PRIMARY KEY, title TEXT, artist TEXT, duration INTEGER, url TEXT, local_path TEXT, is_fav INTEGER DEFAULT 0, added_at REAL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)")
+        conn.execute("CREATE TABLE IF NOT EXISTS playlist_tracks (playlist_id INTEGER, track_id TEXT, pos INTEGER, PRIMARY KEY (playlist_id, track_id))")
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        try: conn.execute("ALTER TABLE tracks ADD COLUMN is_drm INTEGER DEFAULT 0")
+        except Exception: pass
+        conn.execute("INSERT OR IGNORE INTO playlists (id, name) VALUES (1, 'Избранное')")
+        for k, v in DEFAULTS.items():
+            conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
+    return conn
+
+def fmt_time(sec):
+    if not sec or sec < 0: return "00:00"
+    m, s = divmod(int(sec), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+def safe_filename(name):
+    return re.sub(r'[\\/*?:"<>|]+', "_", name).strip()[:90] or "track"
+
+def clip_w(s, max_w):
+    if max_w <= 0: return ""
+    res, w = [], 0
+    for ch in s:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if w + cw > max_w:
+            if max_w >= 2 and res:
+                while res and w + 1 > max_w:
+                    last = res.pop()
+                    w -= 2 if unicodedata.east_asian_width(last) in ("W", "F") else 1
+                res.append("…")
+            break
+        res.append(ch); w += cw
+    return "".join(res)
+
+def pad_w(s, max_w):
+    c = clip_w(s, max_w)
+    w = sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in c)
+    return c + " " * max(0, max_w - w)
+
+GIST_API = "https://github.com"
+TOK_FILE = APP_DIR / "gist_token"
+COOK_FILE = APP_DIR / "cookies.txt"
+
+def get_gist_token():
+    if TOK_FILE.exists():
+        t = TOK_FILE.read_text().strip()
+        if t: return t
+    gc = Path.home() / ".git-credentials"
+    if gc.exists():
+        for ln in gc.read_text().splitlines():
+            if "github.com" in ln and ":" in ln and "@" in ln:
+                return ln.split(":")[2].split("@")[0].strip()
+    return ""
+
+def hash_pw(pw, salt_hex=None):
+    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 100000).hex()
+    return salt.hex(), h
+
+class GistStore:
+    def __init__(self):
+        self.cache_file = APP_DIR / "cloud_cache.json"
+        self.data = {"_meta": {"announcement": ""}, "users": {}}
+        if self.cache_file.exists():
+            try: self.data = json.loads(self.cache_file.read_text())
+            except Exception: pass
+
+    def _save_cache(self):
+        self.cache_file.write_text(json.dumps(self.data, ensure_ascii=False, indent=2))
+
+    def pull(self):
+        tok = get_gist_token()
+        if not tok: return False, "Не указан токен GitHub (добавь его в Настройках)"
+        req = urllib.request.Request(GIST_API, headers={"Authorization": f"token {tok}", "Accept": "application/vnd.github+json", "User-Agent": "termux-music"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            obj = json.loads(r.read().decode())
+        raw = obj.get("files", {}).get("users.json", {}).get("content", "{}")
+        self.data = json.loads(raw)
+        self.data.setdefault("_meta", {"announcement": ""})
+        self.data.setdefault("users", {})
+        if self.cleanup_expired_bans(): self.push()
+        self._save_cache()
+        return True, "OK"
+
+    def push(self):
+        tok = get_gist_token()
+        if not tok: return False, "Не указан токен GitHub"
+        self._save_cache()
+        body = json.dumps({"files": {"users.json": {"content": json.dumps(self.data, ensure_ascii=False, indent=2)}}}).encode()
+        req = urllib.request.Request(GIST_API, data=body, method="PATCH", headers={"Authorization": f"token {tok}", "Accept": "application/vnd.github+json", "User-Agent": "termux-music"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            r.read()
+        return True, "OK"
+
+    def cleanup_expired_bans(self):
+        now = time.time(); changed = False
+        for u in list(self.data["users"].keys()):
+            b = self.data["users"][u].get("ban")
+            if b and b.get("type") == "perm" and now - float(b.get("banned_at", now)) >= 259200:
+                del self.data["users"][u]; changed = True
+        return changed
+
+class MusicEngine:
+    def __init__(self, db):
+        self.db, self.lock = db, threading.RLock()
+        self.cfg = {r["key"]: r["value"] for r in self.db.execute("SELECT key, value FROM settings").fetchall()}
+        self.mpv_proc, self.queue, self.q_idx = None, [], -1
+        self.loop_mode, self.paused = "OFF", False
+        self.pos, self.dur, self.volume = 0.0, 0.0, 100
+        self.status_msg = "Готов. Нажми '/' для поиска"
+        self.last_error = None
+        self.store = GistStore()
+        self.user = self.cfg.get("active_user", "")
+        self.is_admin = (self.cfg.get("is_admin", "no") == "yes")
+        self.downloading, self.searching, self.resolving, self.running = set(), False, False, True
+        for f in MUSIC_DIR.iterdir():
+            m = re.search(r"\[([^\]]+)\]\.", f.name)
+            if m:
+                with self.db:
+                    self.db.execute("UPDATE tracks SET local_path = ? WHERE id = ?", (str(f), m.group(1)))
+        self.update_payload = None
+        self._start_mpv()
+        self.check_update_bg()
+        threading.Thread(target=self._ipc_poller, daemon=True).start()
+
+    def set_cfg(self, key, val):
+        self.cfg[key] = str(val)
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, str(val)))
+
+    def _fmt_arg(self):
+        return "worstaudio[abr>=64]/bestaudio" if self.cfg.get("quality") == "eco" else "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
+
+    def _start_mpv(self):
+        if os.path.exists(IPC_SOCK): os.unlink(IPC_SOCK)
+        self.mpv_proc = subprocess.Popen([
+            "mpv", "--no-video", "--idle=yes", "--really-quiet", "--ytdl=yes",
+            f"--ytdl-format={self._fmt_arg()}", "--script-opts=ytdl_hook-ytdl_path=yt-dlp",
+            f"--input-ipc-server={IPC_SOCK}"
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(30):
+            if os.path.exists(IPC_SOCK): break
+            time.sleep(0.1)
+        self.apply_eq()
+
+    def apply_eq(self):
+        preset = self.cfg.get("eq_preset", "OFF")
+        if preset == "BASS":
+            self._mpv_cmd(["set_property", "af", "lavfi=[equalizer=f=65:width_type=h:width=55:g=6]"])
+        elif preset == "NIGHT":
+            self._mpv_cmd(["set_property", "af", "lavfi=[acompressor=threshold=-20dB:ratio=4:attack=20:release=250]"])
+        else:
+            self._mpv_cmd(["set_property", "af", ""])
+
+    def _mpv_cmd(self, cmd):
+        if not os.path.exists(IPC_SOCK): return None
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.4); s.connect(IPC_SOCK)
+                s.sendall((json.dumps({"command": cmd}) + "\n").encode())
+                for line in s.recv(4096).decode(errors="ignore").splitlines():
+                    obj = json.loads(line)
+                    if "error" in obj: return obj.get("data")
+        except Exception: return None
+
+    def _ipc_poller(self):
+        while self.running:
+            time.sleep(0.35)
+            if self.mpv_proc and self.mpv_proc.poll() is not None:
+                self._start_mpv(); continue
+            idle = self._mpv_cmd(["get_property", "idle-active"])
+            p, d = self._mpv_cmd(["get_property", "time-pos"]), self._mpv_cmd(["get_property", "duration"])
+            pause, vol = self._mpv_cmd(["get_property", "pause"]), self._mpv_cmd(["get_property", "volume"])
+            if isinstance(p, (int, float)): self.pos = float(p)
+            if isinstance(d, (int, float)): self.dur = float(d)
+            if isinstance(pause, bool): self.paused = pause
+            if isinstance(vol, (int, float)): self.volume = int(vol)
+            if idle is True and not self.resolving and self.queue and self.q_idx >= 0: self._on_track_finished()
+
+    def _on_track_finished(self):
+        with self.lock:
+            if not self.queue or self.q_idx < 0: return
+            if self.loop_mode == "ONE": self.play_index(self.q_idx)
+            elif self.cfg.get("shuffle") == "1" and len(self.queue) > 1:
+                self.play_index(random.choice([i for i in range(len(self.queue)) if i != self.q_idx]))
+            elif self.q_idx + 1 < len(self.queue): self.play_index(self.q_idx + 1)
+            elif self.loop_mode == "ALL": self.play_index(0)
+            else: self.status_msg, self.pos = "Треки в очереди закончились", 0.0
+
+    def _notify(self, t):
+        import shutil
+        if shutil.which("termux-notification"):
+            py = f"{sys.executable} -c \"import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect('{IPC_SOCK}');s.send(sys.argv[1].encode())\""
+            sc = f"{py} '{{\"command\":[\"cycle\",\"pause\"]}}\n'"
+            sn = f"{py} '{{\"command\":[\"playlist-next\"]}}\n'"
+            sb = f"{py} '{{\"command\":[\"playlist-prev\"]}}\n'"
+            art = t.get("artist") or "Termux Music"
+            cmd = ["termux-notification", "--id", "tm_play", "--type", "media", "--title", t["title"], "--content", art, "--ongoing", "--media-previous", sb, "--media-pause", sc, "--media-play", sc, "--media-next", sn]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def upsert_track(self, t):
+        with self.db:
+            r = self.db.execute("SELECT local_path, is_fav FROM tracks WHERE id = ?", (t["id"],)).fetchone()
+            if r:
+                self.db.execute("UPDATE tracks SET url = ?, artist = ? WHERE id = ?", (t["url"], t.get("artist",""), t["id"]))
+                if r["local_path"]: t["local_path"] = r["local_path"]
+                t["is_fav"] = r["is_fav"]
+            else:
+                self.db.execute("INSERT INTO tracks (id, title, artist, duration, url, local_path, is_fav, added_at, is_drm) VALUES (?,?,?,?,?,?,0,?,0)", (t["id"], t["title"], t.get("artist",""), t.get("duration",0), t["url"], t.get("local_path"), time.time()))
+        return t
+
+    def report_err(self, msg):
+        self.last_error = str(msg).strip() + ("\n(Трек защищён от скачивания — выбери другой вариант в поиске или переключись на YouTube в Настройках [4])" if "DRM protected" in str(msg) else "")
+        self.status_msg = f"Ошибка: {self.last_error.splitlines()[-1][:40]}"
+
+    def play_index(self, idx):
+        with self.lock:
+            if not (0 <= idx < len(self.queue)): return
+            self.q_idx = idx; t = self.queue[idx]
+            r = self.db.execute("SELECT local_path, is_fav FROM tracks WHERE id = ?", (t["id"],)).fetchone()
+            if r: t["local_path"], t["is_fav"] = r["local_path"], r["is_fav"]
+            off = t.get("local_path") and os.path.exists(t["local_path"])
+            self.pos, self.dur, self.paused = 0.0, float(t.get("duration") or 0), False
+            if off:
+                self.resolving = False
+                self._mpv_cmd(["loadfile", t["local_path"], "replace"])
+                self._mpv_cmd(["set_property", "pause", False])
+                self.status_msg = f"[Офлайн] {t['title']}"; self._notify(t); return
+            self.resolving = True; self.status_msg = f"Загружаю: {t['title']}..."
+            def w(tid=str(t["id"]), url=t["url"], title=t["title"], tr=t):
+                try:
+                    target = f"soundcloud:tracks:{tid.split(':')[-1]}" if "api." in url else url
+                    stream = subprocess.check_output([*(["yt-dlp", "--extractor-args", "youtube:player_client=mweb,web", "--js-runtimes", "quickjs", "--remote-components", "ejs:github"] + (["--cookies", str(COOK_FILE)] if COOK_FILE.exists() else [])), "-f", "bestaudio/best/b", "--no-playlist", "--no-warnings", "-g", target], stderr=subprocess.STDOUT, timeout=20).decode(errors="ignore").strip().splitlines()[0]
+                    if self.q_idx == idx and str(self.queue[idx]["id"]) == tid:
+                        self._mpv_cmd(["loadfile", (url if ".m3u8" in stream and "api." not in url else stream), "replace"])
+                        self._mpv_cmd(["set_property", "pause", False])
+                        self.status_msg = f"[Онлайн] {title}"; self._notify(tr)
+                except subprocess.CalledProcessError as ex:
+                    err = (ex.output or b"").decode(errors="ignore").strip()
+                    if "DRM protected" in err:
+                        with self.db: self.db.execute("UPDATE tracks SET is_drm=1 WHERE id=?", (tid,))
+                        try:
+                            alt = subprocess.check_output([*(["yt-dlp", "--extractor-args", "youtube:player_client=mweb,web", "--js-runtimes", "quickjs", "--remote-components", "ejs:github"] + (["--cookies", str(COOK_FILE)] if COOK_FILE.exists() else [])), "--ignore-errors", "-f", "bestaudio/best/b", "--no-warnings", "-g", f"scsearch3:{tr.get('artist','')} {title}".strip()], stderr=subprocess.DEVNULL, timeout=20).decode().strip().splitlines()
+                            if alt and self.q_idx == idx:
+                                self._mpv_cmd(["loadfile", alt[0], "replace"]); self._mpv_cmd(["set_property", "pause", False]); self.status_msg = f"[Онлайн-замена] {title}"; self._notify(tr); return
+                        except Exception: pass
+                    if self.q_idx == idx and err: self.report_err(err)
+                except Exception as ex:
+                    if self.q_idx == idx: self.report_err(str(ex))
+                finally: self.resolving = False
+            threading.Thread(target=w, daemon=True).start()
+
+    def toggle_pause(self):
+        if self.q_idx < 0: return
+        self.paused = not self.paused
+        self._mpv_cmd(["set_property", "pause", self.paused])
+        self._notify(self.queue[self.q_idx])
+
+    def seek(self, sign):
+        self._mpv_cmd(["seek", int(self.cfg.get("seek_step", 5)) * sign, "relative"])
+
+    def change_vol(self, d):
+        self.volume = max(0, min(150, self.volume + d))
+        self._mpv_cmd(["set_property", "volume", self.volume])
+
+    def cycle_loop(self):
+        m = ["OFF", "ONE", "ALL"]
+        self.loop_mode = m[(m.index(self.loop_mode) + 1) % 3]
+        lbl = {"OFF": "Выкл", "ONE": "Один трек", "ALL": "Вся очередь"}[self.loop_mode]
+        self.status_msg = f"Повтор: {lbl}"
+
+    def search_online(self, q, cb, limit=10):
+        def w():
+            src = self.cfg.get("search_source", "sc")
+            self.searching, self.status_msg = True, f"Ищу в {'YouTube' if src=='yt' else 'SoundCloud'}: {q}..."
+            try:
+                cmd = [*(["yt-dlp", "--extractor-args", "youtube:player_client=mweb,web", "--js-runtimes", "quickjs", "--remote-components", "ejs:github"] + (["--cookies", str(COOK_FILE)] if COOK_FILE.exists() else [])), "--flat-playlist", "--dump-single-json", "--no-warnings", (f"ytsearch{limit}:{q} audio" if (src == "yt" and self.cfg.get("yt_only_music", "1") == "1") else f"{src}search{limit}:{q}")]
+                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=30).decode()
+                res = []
+                for e in json.loads(out).get("entries", []):
+                    vid = str(e.get("id") or "")
+                    if not vid or e.get("_type") == "channel": continue
+                    if src == "yt" and self.cfg.get("yt_only_music", "1") == "1" and not (35 <= int(e.get("duration") or 0) <= 720): continue
+                    if self.db.execute("SELECT 1 FROM tracks WHERE id=? AND is_drm=1", (vid,)).fetchone(): continue
+                    u = e.get("webpage_url") or e.get("original_url") or e.get("url") or ""
+                    if not u.startswith("http"):
+                        u = ("https://soundcloud.com" + u) if (src == "sc" and u.startswith("/")) else f"https://youtube.com{vid}"
+                    art = e.get("uploader") or e.get("channel") or e.get("artist") or ""
+                    if any(x in u for x in ("/channel/", "/@", "/playlist?")) or (src == "yt" and not e.get("duration")): continue
+                    res.append(self.upsert_track({"id": vid, "title": e.get("title") or "Без названия", "artist": art, "duration": int(e.get("duration") or 0), "url": u, "local_path": None, "is_fav": 0}))
+                self.status_msg = f"Найдено треков: {len(res)}"; cb(res)
+            except Exception as ex: self.report_err(ex); cb([])
+            finally: self.searching = False
+        threading.Thread(target=w, daemon=True).start()
+
+    def download_bg(self, t, force=False):
+        if not force and self.cfg.get("auto_download") != "1": return
+        tid = t["id"]
+        if (t.get("local_path") and os.path.exists(t["local_path"])) or tid in self.downloading: return
+        if not str(t.get("url", "")).startswith("http"): return
+        self.downloading.add(tid)
+        def w():
+            self.status_msg = f"Сохраняю: {t['title'][:30]}..."
+            try:
+                tmpl = str(MUSIC_DIR / f"{safe_filename(t['title'])} [{tid}].%(ext)s")
+                subprocess.run([*(["yt-dlp", "--extractor-args", "youtube:player_client=mweb,web", "--js-runtimes", "quickjs", "--remote-components", "ejs:github"] + (["--cookies", str(COOK_FILE)] if COOK_FILE.exists() else [])), "-f", "bestaudio/best/b", "--no-playlist", "--no-warnings", "-o", tmpl, t["url"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=180)
+                m = [f for f in MUSIC_DIR.iterdir() if f"[{tid}]" in f.name]
+                if m:
+                    lp = str(m[0])
+                    with self.db: self.db.execute("UPDATE tracks SET local_path = ? WHERE id = ?", (lp, tid))
+                    t["local_path"], self.status_msg = lp, f"Сохранено: {t['title'][:30]}"
+            except Exception: self.status_msg = f"Не удалось сохранить: {t['title'][:25]}"
+            finally: self.downloading.discard(tid)
+        threading.Thread(target=w, daemon=True).start()
+
+    def toggle_fav(self, t):
+        self.upsert_track(t)
+        nf = 0 if t.get("is_fav") else 1
+        t["is_fav"] = nf
+        with self.db:
+            self.db.execute("UPDATE tracks SET is_fav = ? WHERE id = ?", (nf, t["id"]))
+            if nf: self.db.execute("INSERT OR IGNORE INTO playlist_tracks VALUES (1,?,?)", (t["id"], int(time.time())))
+            else: self.db.execute("DELETE FROM playlist_tracks WHERE playlist_id=1 AND track_id=?", (t["id"],))
+        if nf:
+            auto = self.cfg.get("auto_download") == "1"
+            self.status_msg = f"В Избранном{' и скачивается' if auto else ''}: {t['title'][:25]}"
+            self.download_bg(t)
+        else: self.status_msg = "Убрано из Избранного"
+
+    def add_to_playlist(self, name, t):
+        self.upsert_track(t)
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO playlists (name) VALUES (?)", (name,))
+            pid = self.db.execute("SELECT id FROM playlists WHERE name=?", (name,)).fetchone()["id"]
+            self.db.execute("INSERT OR IGNORE INTO playlist_tracks VALUES (?,?,?)", (pid, t["id"], int(time.time())))
+        auto = self.cfg.get("auto_download") == "1"
+        self.status_msg = f"Добавлено в «{name}»{' и скачивается' if auto else ''}"; self.download_bg(t)
+
+    def import_local_music(self):
+        exts = {".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav"}
+        cnt = 0
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO playlists (name) VALUES ('Локальная музыка')")
+            pid = self.db.execute("SELECT id FROM playlists WHERE name='Локальная музыка'").fetchone()["id"]
+            for p in SCAN_DIR.rglob("*"):
+                if p.is_file() and p.suffix.lower() in exts:
+                    tid = "loc_" + hashlib.md5(str(p).encode()).hexdigest()[:12]
+                    self.db.execute("INSERT OR IGNORE INTO tracks VALUES (?,?,?,?,?,?,0,?)", (tid, p.stem, "Local", 0, str(p), str(p), time.time()))
+                    self.db.execute("INSERT OR IGNORE INTO playlist_tracks VALUES (?,?,?)", (pid, tid, int(time.time())))
+                    cnt += 1
+        self.status_msg = f"Найдено файлов на телефоне: {cnt}"
+
+    def download_missing_favs(self):
+        rows = self.db.execute("SELECT * FROM tracks WHERE is_fav = 1").fetchall()
+        st = 0
+        for r in rows:
+            t = dict(r)
+            if not (t.get("local_path") and os.path.exists(t["local_path"])): self.download_bg(t, force=True); st += 1
+        self.status_msg = f"Загружаю треков: {st}" if st else "Все избранные треки уже на телефоне"
+
+    def load_pl_tracks(self, pid):
+        r = self.db.execute("SELECT name FROM playlists WHERE id = ?", (pid,)).fetchone()
+        if r and r["name"] == "Избранное":
+            return [dict(x) for x in self.db.execute("SELECT * FROM tracks WHERE is_fav = 1 ORDER BY added_at DESC").fetchall()]
+        if r and r["name"] == "Скачанное":
+            rows = [dict(x) for x in self.db.execute("SELECT * FROM tracks WHERE local_path IS NOT NULL AND local_path != '' ORDER BY added_at DESC").fetchall()]
+            return [x for x in rows if os.path.exists(x["local_path"])]
+        return [dict(x) for x in self.db.execute("SELECT t.* FROM tracks t JOIN playlist_tracks pt ON t.id = pt.track_id WHERE pt.playlist_id = ? ORDER BY pt.pos", (pid,)).fetchall()]
+
+    def toggle_download(self, t):
+        r = self.db.execute("SELECT local_path FROM tracks WHERE id = ?", (t["id"],)).fetchone()
+        lp = (r["local_path"] if r else None) or t.get("local_path")
+        if not (lp and os.path.exists(lp)):
+            for fn in os.listdir(MUSIC_DIR):
+                if t["id"] in fn:
+                    lp = str(MUSIC_DIR / fn); break
+        if lp and os.path.exists(lp):
+            try: os.remove(lp)
+            except Exception: pass
+            with self.db: self.db.execute("UPDATE tracks SET local_path = NULL WHERE id = ?", (t["id"],))
+            t["local_path"] = None
+            self.status_msg = f"Удалено из памяти: {t['title']}"
+        else:
+            self.download_bg(t, force=True)
+
+    def clean_orphan_cache(self):
+        rows = self.db.execute("SELECT id, local_path FROM tracks WHERE is_fav = 0 AND local_path IS NOT NULL AND local_path != '' AND id NOT IN (SELECT DISTINCT pt.track_id FROM playlist_tracks pt JOIN playlists p ON pt.playlist_id = p.id WHERE p.name NOT IN ('Избранное', 'Скачанное', 'Локальная музыка'))").fetchall()
+        cnt, freed = 0, 0
+        for r in rows:
+            lp = r["local_path"]
+            if lp and str(MUSIC_DIR) in lp and os.path.exists(lp):
+                try: freed += os.path.getsize(lp); os.remove(lp); cnt += 1
+                except Exception: pass
+            with self.db: self.db.execute("UPDATE tracks SET local_path = NULL WHERE id = ?", (r["id"],))
+        self.status_msg = f"Очищено: {cnt} треков (освободилось {round(freed/1048576, 1)} МБ)"
+
+    def get_playlists(self):
+        return [dict(r) for r in self.db.execute("SELECT p.id, p.name, COUNT(pt.track_id) cnt FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id GROUP BY p.id ORDER BY p.id").fetchall()]
+
+    def offline_count(self):
+        return sum(1 for r in self.db.execute("SELECT local_path FROM tracks WHERE local_path IS NOT NULL") if r[0] and os.path.exists(r[0]))
+
+    def check_update_bg(self):
+        if not UPDATE_URL: return
+        def w():
+            try:
+                req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "termux-music"})
+                with urllib.request.urlopen(req, timeout=4) as r: raw = r.read().decode("utf-8", errors="ignore")
+                m = re.search(r'^VERSION\s*=\s*"([^"]+)"', raw, re.M)
+                if m and tuple(map(int, m.group(1).split("."))) > tuple(map(int, VERSION.split("."))) and "def run_tui" in raw:
+                    self.update_payload, self.update_ver = raw, m.group(1)
+                    self.status_msg = f"Вышло обновление v{self.update_ver} (нажми U)"
+            except Exception: pass
+        threading.Thread(target=w, daemon=True).start()
+
+    def apply_update(self):
+        if not getattr(self, "update_payload", None):
+            self.status_msg = "Новых обновлений нет"; return
+        try:
+            me = os.path.realpath(__file__)
+            tmp = me + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f: f.write(self.update_payload)
+            py_compile.compile(tmp, doraise=True)
+            if os.path.exists(me): os.replace(me, me + ".bak")
+            os.replace(tmp, me); os.chmod(me, 0o755)
+            self.shutdown(); os.execv(sys.executable, [sys.executable, me])
+        except Exception as e: self.status_msg = f"Ошибка обновления: {str(e)[:35]}"
+
+    def _check_ban_msg(self, uobj):
+        b = uobj.get("ban")
+        if not b: return None
+        now = time.time(); reason = b.get("reason") or "причина не указана"
+        if b.get("type") == "temp":
+            until = float(b.get("until", 0))
+            if now >= until:
+                uobj["ban"] = None; return None
+            rem_h = round((until - now) / 3600, 1)
+            return f"Доступ к аккаунту временно закрыт\nПричина: {reason}\nРазблокировка через ~{rem_h} ч."
+        if b.get("type") == "perm":
+            rem_d = max(0.0, round((259200 - (now - float(b.get("banned_at", now)))) / 86400, 1))
+            return f"Аккаунт заблокирован бессрочно\nПричина: {reason}\nПрофиль будет удалён через {rem_d} дн."
+        return None
+
+    def register_user(self, uname, pw):
+        uname = uname.strip()
+        if len(uname) < 3 or len(pw) < 4: return False, "Логин должен быть от 3 символов, пароль — от 4"
+        ok, msg = self.store.pull()
+        if not ok: return False, msg
+        if uname in self.store.data["users"]: return False, "Этот логин уже занят"
+        salt, h = hash_pw(pw); now = int(time.time())
+        self.store.data["users"][uname] = {"salt": salt, "hash": h, "is_admin": "no", "ban": None, "created_at": now, "last_seen": now, "playlists": {}, "tracks": {}}
+        ok, msg = self.store.push()
+        if not ok: return False, msg
+        self.user, self.is_admin = uname, False
+        self.set_cfg("active_user", uname); self.set_cfg("is_admin", "no")
+        self.sync_cloud()
+        return True, f"Готово! Аккаунт {uname} создан"
+
+    def login_user(self, uname, pw):
+        uname = uname.strip()
+        ok, msg = self.store.pull()
+        if not ok: return False, msg
+        uobj = self.store.data["users"].get(uname)
+        if not uobj: return False, "Аккаунт с таким логином не найден"
+        _, h = hash_pw(pw, uobj.get("salt"))
+        if h != uobj.get("hash"): return False, "Неверный пароль"
+        bmsg = self._check_ban_msg(uobj)
+        if bmsg: return False, bmsg
+        uobj["last_seen"] = int(time.time())
+        self.user = uname; self.is_admin = (uobj.get("is_admin") == "yes")
+        self.set_cfg("active_user", uname); self.set_cfg("is_admin", "yes" if self.is_admin else "no")
+        self.sync_cloud()
+        motd = self.store.data.get("_meta", {}).get("announcement", "").strip()
+        return True, (f"Объявление: {motd}" if motd else f"Вы вошли как {uname}")
+
+    def logout_user(self):
+        if self.user:
+            ok, _ = self.store.pull()
+            if ok and self.user in self.store.data["users"]:
+                bmsg = self._check_ban_msg(self.store.data["users"][self.user])
+                if bmsg: return False, bmsg
+        self.user, self.is_admin = "", False
+        self.set_cfg("active_user", ""); self.set_cfg("is_admin", "no")
+        return True, "Вы вышли из аккаунта (режим гостя)"
+
+    def sync_cloud(self):
+        if not self.user: return False, "Сначала войди в аккаунт в Настройках"
+        ok, msg = self.store.pull()
+        if not ok: return False, msg
+        uobj = self.store.data["users"].get(self.user)
+        if not uobj:
+            self.user, self.is_admin = "", False
+            self.set_cfg("active_user", ""); self.set_cfg("is_admin", "no")
+            return False, "Этот аккаунт был удалён администратором"
+        bmsg = self._check_ban_msg(uobj)
+        if bmsg: return False, bmsg
+        self.is_admin = (uobj.get("is_admin") == "yes")
+        self.set_cfg("is_admin", "yes" if self.is_admin else "no")
+        c_tracks = uobj.setdefault("tracks", {})
+        c_pls = uobj.setdefault("playlists", {})
+        with self.db:
+            for tid, td in c_tracks.items():
+                self.db.execute("INSERT OR IGNORE INTO tracks (id, title, artist, duration, url, local_path, is_fav, added_at, is_drm) VALUES (?,?,?,?,?,NULL,?, ?,0)", (tid, td.get("title",""), td.get("artist",""), td.get("duration",0), td.get("url",""), int(td.get("is_fav",0)), time.time()))
+                if td.get("is_fav"): self.db.execute("UPDATE tracks SET is_fav=1 WHERE id=?", (tid,))
+            for pname, tids in c_pls.items():
+                self.db.execute("INSERT OR IGNORE INTO playlists (name) VALUES (?)", (pname,))
+                pid = self.db.execute("SELECT id FROM playlists WHERE name=?", (pname,)).fetchone()["id"]
+                for pos_i, tid in enumerate(tids):
+                    self.db.execute("INSERT OR IGNORE INTO playlist_tracks VALUES (?,?,?)", (pid, tid, pos_i))
+        for r in self.db.execute("SELECT * FROM tracks").fetchall():
+            d = dict(r)
+            if str(d["url"]).startswith("http"):
+                c_tracks[d["id"]] = {"title": d["title"], "artist": d["artist"], "duration": d["duration"], "url": d["url"], "is_fav": d["is_fav"]}
+        for pl in self.get_playlists():
+            if pl["name"] == "Локальная музыка": continue
+            trs = self.load_pl_tracks(pl["id"])
+            c_pls[pl["name"]] = [x["id"] for x in trs if str(x["url"]).startswith("http")]
+        uobj["last_seen"] = int(time.time())
+        ok, msg = self.store.push()
+        return (True, f"Плейлисты синхронизированы ({self.user})") if ok else (False, msg)
+
+    def admin_stats(self):
+        us = self.store.data.get("users", {})
+        now = time.time(); tot = len(us)
+        adm = sum(1 for u in us.values() if u.get("is_admin") == "yes")
+        act24 = sum(1 for u in us.values() if now - u.get("last_seen", 0) <= 86400)
+        banned = sum(1 for u in us.values() if u.get("ban"))
+        pls_c = sum(len(u.get("playlists", {})) for u in us.values())
+        tr_c = sum(len(u.get("tracks", {})) for u in us.values())
+        return f"Всего людей: {tot} (админов: {adm})\nЗаходили за сутки: {act24} | В бане: {banned}\nСохранено плейлистов: {pls_c} | Треков: {tr_c}"
+
+    def shutdown(self):
+        self.running = False; self._mpv_cmd(["quit"])
+        if self.mpv_proc: self.mpv_proc.terminate()
+        subprocess.Popen(["termux-notification-remove", "tm_play"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.path.exists(IPC_SOCK): os.unlink(IPC_SOCK)
+
+def prompt_in(scr, txt):
+    h, w = scr.getmaxyx()
+    scr.nodelay(False); curses.curs_set(1); buf = []
+    while True:
+        scr.attron(curses.color_pair(3)); scr.addstr(h - 1, 0, pad_w(txt + "".join(buf), w - 1)); scr.attroff(curses.color_pair(3))
+        scr.move(h - 1, min(w - 2, len(txt) + len(buf))); scr.refresh()
+        try: ch = scr.get_wch()
+        except Exception: continue
+        if ch in ("\n", "\r", 10, 13): break
+        if ch in (27, "\x1b"): buf = []; break
+        if ch in (curses.KEY_BACKSPACE, "\x7f", "\b", 127, 8):
+            if buf: buf.pop()
+        elif isinstance(ch, str) and ch.isprintable(): buf.append(ch)
+    scr.nodelay(True); scr.timeout(200); curses.curs_set(0)
+    return "".join(buf).strip()
+
+def run_tui(scr):
+    curses.curs_set(0); scr.nodelay(True); scr.timeout(200)
+    curses.start_color(); curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_CYAN, -1); curses.init_pair(2, curses.COLOR_GREEN, -1)
+    curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_CYAN); curses.init_pair(4, curses.COLOR_YELLOW, -1)
+    eng = MusicEngine(init_db())
+    mode, s_res, pls, act_pl, pl_tr, cur = "QUEUE", [], eng.get_playlists(), None, [], 0
+    s_q, s_lim, s_exh, pl_filt = "", 10, False, ""
+    fl = lambda xs, k: [x for x in xs if pl_filt.lower() in (x.get(k,"") + " " + x.get("artist","")).lower()] if pl_filt else xs
+    def cfg_items():
+        c = eng.cfg
+        return [
+            ("auto_download", f"Автосохранение избранного: {'ВКЛ' if c.get('auto_download')=='1' else 'ВЫКЛ'}"),
+            ("search_source", f"Где искать музыку: {'YouTube' if c.get('search_source')=='yt' else 'SoundCloud'}"),
+            ("yt_only_music", f"Фильтр YouTube: {'Только музыка' if c.get('yt_only_music','1')=='1' else 'Все видео и подкасты'}"),
+            ("quality", f"Качество звука: {'Экономия трафика' if c.get('quality')=='eco' else 'Лучшее'}"),
+            ("eq_preset", f"Эквалайзер: {c.get('eq_preset','OFF')}"),
+            ("shuffle", f"Случайный порядок: {'ВКЛ' if c.get('shuffle')=='1' else 'ВЫКЛ'}"),
+            ("seek_step", f"Шаг перемотки: {c.get('seek_step','5')} сек"),
+            ("notify", f"Плеер в шторке уведомлений: {'ВКЛ' if c.get('notify')=='1' else 'ВЫКЛ'}"),
+            ("act_import", "Найти музыку на телефоне (/sdcard/Music)"),
+            ("act_dl_fav", "Докачать недостающие треки из Избранного"),
+            ("act_clean_cache", "Очистить кэш (удалить треки вне плейлистов)"),
+            ("acc_login", f"Войти в аккаунт (сейчас: {eng.user or 'Гость'})"),
+            ("acc_reg", "Создать новый аккаунт"),
+            ("acc_sync", "Синхронизировать плейлисты с облаком"),
+            ("acc_logout", "Выйти из аккаунта"),
+            ("acc_tok", "Указать токен GitHub Gist"),
+            ("yt_cook", f"Подключить cookies.txt для YouTube ({'подключён' if COOK_FILE.exists() else 'нет'})"),
+            *([("adm_panel", "Панель администратора: статистика и люди")] if eng.is_admin else []),
+        ]
+    items_fn = lambda: eng.queue if mode == "QUEUE" else (s_res if mode == "SEARCH" else (fl(pls, "name") if mode == "PLAYLISTS" else (fl(pl_tr, "title") if mode == "PL_TRACKS" else cfg_items())))
+    try:
+        while True:
+            if curses.is_term_resized(*scr.getmaxyx()): curses.resize_term(0, 0)
+            scr.erase(); h, w = scr.getmaxyx(); W = max(10, w - 1)
+            if h < 8 or W < 20: scr.addstr(0, 0, clip_w("Мало места", W)); scr.refresh(); time.sleep(0.2); continue
+            compact = (h < 15)
+            scr.attron(curses.color_pair(1) | curses.A_BOLD); scr.addstr(0, 0, clip_w(f">> TERMUX-MUSIC // {eng.user + (' [ADMIN]' if eng.is_admin else '') if eng.user else 'Гость'}", W)); scr.attroff(curses.color_pair(1) | curses.A_BOLD)
+            scr.attron(curses.color_pair(3)); scr.addstr(1, 0, pad_w(f" [1]Очер({len(eng.queue)}) [2]Поиск({len(s_res)}) [3]Плейл [4]Настр ", W)); scr.attroff(curses.color_pair(3))
+            ct = eng.queue[eng.q_idx] if 0 <= eng.q_idx < len(eng.queue) else None
+            np = f"{'⏸' if eng.paused else '▶'} {'★' if ct.get('is_fav') else '☆'} {'[OFF]' if (ct.get('local_path') and os.path.exists(ct['local_path'])) else '[NET]'} {ct['title']}" if ct else "■ Нажми '/' чтобы найти музыку"
+            np_y = 2 if compact else 3
+            scr.attron(curses.color_pair(2) | curses.A_BOLD); scr.addstr(np_y, 0, clip_w(np, W)); scr.attroff(curses.color_pair(2) | curses.A_BOLD)
+            bw = max(6, W - 16); rat = max(0.0, min(1.0, (eng.pos / eng.dur) if eng.dur > 0 else 0.0))
+            scr.addstr(np_y + 1, 0, clip_w(f"{fmt_time(eng.pos)} [{'#'*int(bw*rat)+'-'*(bw-int(bw*rat))}] {fmt_time(eng.dur)}", W))
+            if not compact:
+                scr.attron(curses.color_pair(4))
+                shf = " | Shf" if eng.cfg.get("shuffle") == "1" else ""
+                scr.addstr(5, 0, clip_w(f"Loop:{eng.loop_mode}{shf} | Vol:{eng.volume}% | Офл:{eng.offline_count()}(⬇{len(eng.downloading)})", W))
+                scr.attroff(curses.color_pair(4)); scr.addstr(6, 0, "-" * W); top = 7
+            else: top = 4
+            items = items_fn(); cur = max(0, min(cur, max(0, len(items) - 1))); lh = max(1, h - top - 2)
+            if mode == "PL_TRACKS" and act_pl and lh > 1:
+                scr.addstr(top, 0, clip_w(f"Плейлист: {act_pl['name']} (Esc-назад)", W)); top += 1; lh -= 1
+            off = max(0, cur - lh + 1)
+            for i in range(lh):
+                idx = off + i
+                if idx >= len(items): break
+                if mode == "PLAYLISTS": line = f" * {items[idx]['name']} ({items[idx]['cnt']})"
+                elif mode == "SETTINGS": line = f" > {items[idx][1]}"
+                else:
+                    t = items[idx]
+                    nm = f"#{idx+1} " if mode=="SEARCH" else ""
+                    line = f"{'>' if (mode=='QUEUE' and idx==eng.q_idx) else ' '}{'*' if t.get('is_fav') else ' '}{'[OFF]' if (t.get('local_path') and os.path.exists(t['local_path'])) else '[NET]'}{'v' if t['id'] in eng.downloading else ''} {nm}{(t.get('artist','')+' - ') if (t.get('artist') and t['artist'].lower() not in t['title'].lower() and t['artist']!='Local') else ''}{t['title']} ({fmt_time(t.get('duration'))})"
+                if idx == cur: scr.attron(curses.color_pair(3)); scr.addstr(top + i, 0, pad_w(line, W)); scr.attroff(curses.color_pair(3))
+                else: scr.addstr(top + i, 0, clip_w(line, W))
+            if eng.last_error:
+                import textwrap
+                bw2 = max(24, W - 4); bx = max(0, (W - bw2) // 2)
+                elines = []
+                for ln in eng.last_error.splitlines():
+                    elines.extend(textwrap.wrap(ln, width=max(10, bw2 - 4)) or [""])
+                elines = elines[:max(3, h - 7)]
+                bh = len(elines) + 4; by = max(1, (h - bh) // 2)
+                scr.attron(curses.color_pair(4) | curses.A_REVERSE)
+                scr.addstr(by, bx, pad_w(" ! ОШИБКА !", bw2))
+                for ri, el in enumerate(elines): scr.addstr(by + 1 + ri, bx, pad_w(" " + el, bw2))
+                scr.addstr(by + 1 + len(elines), bx, pad_w("", bw2))
+                scr.addstr(by + 2 + len(elines), bx, pad_w(" [Enter/I]Игнор [U]Обнов [Q]Вых", bw2))
+                scr.attroff(curses.color_pair(4) | curses.A_REVERSE); scr.refresh()
+                k = scr.getch()
+                if k in (10, 13, 27, ord("i"), ord("I")): eng.last_error = None; continue
+                elif k in (ord("u"), ord("U")):
+                    eng.check_update_bg(); time.sleep(1.5)
+                    if getattr(eng, "update_payload", None): eng.last_error = None; eng.apply_update()
+                    else: eng.last_error = "Новых обновлений нет (сейчас v" + VERSION + ")"
+                elif k in (ord("q"), ord("Q")): break
+                continue
+            scr.attron(curses.color_pair(1))
+            scr.addstr(h - 2, 0, clip_w("[/]Поиск [Spc]Пауз [n/p]Трек [l]Loop [f]★ [a]+Пл [w]Скач [q]Вых", W))
+            scr.attroff(curses.color_pair(1)); scr.addstr(h - 1, 0, clip_w(f"> {eng.status_msg}", W)); scr.refresh()
+            k = scr.getch()
+            if k in (-1, curses.KEY_RESIZE): continue
+            if k in (ord("q"), ord("Q")): break
+            elif k == ord("1"): mode, cur = "QUEUE", max(0, eng.q_idx)
+            elif k == ord("2"): mode, cur = "SEARCH", 0
+            elif k == ord("3"): pls, mode, cur = eng.get_playlists(), "PLAYLISTS", 0
+            elif k == ord("4"): mode, cur = "SETTINGS", 0
+            elif k in (curses.KEY_UP, ord("k")): cur = max(0, cur - 1); curses.flushinp()
+            elif k in (curses.KEY_DOWN, ord("j")):
+                if mode == "SEARCH" and s_res and cur >= len(s_res) - 1 and not eng.searching and not s_exh:
+                    s_lim += 10; exp_l = s_lim
+                    def cb_end(r, l=exp_l): nonlocal s_res, s_exh; s_res = r; s_exh = (len(r) == 0)
+                    eng.search_online(s_q, cb_end, limit=s_lim)
+                cur = min(max(0, len(items) - 1), cur + 1); curses.flushinp()
+            elif k == curses.KEY_LEFT: eng.seek(-1)
+            elif k == curses.KEY_RIGHT: eng.seek(1)
+            elif k == ord(" "): eng.toggle_pause()
+            elif k in (ord("n"), ord("N")) and eng.queue: eng.play_index((eng.q_idx + 1) % len(eng.queue))
+            elif k in (ord("p"), ord("P")) and eng.queue: eng.play_index((eng.q_idx - 1) % len(eng.queue))
+            elif k in (ord("l"), ord("L")): eng.cycle_loop()
+            elif k in (ord("+"), ord("=")): eng.change_vol(5)
+            elif k in (ord("-"), ord("_")): eng.change_vol(-5)
+            elif k in (ord("/"), ord("s"), ord("S")):
+                q = prompt_in(scr, "Поиск: ")
+                if q:
+                    mode, cur, s_res, s_q, s_lim, s_exh = "SEARCH", 0, [], q, 10, False
+                    def cb(r): nonlocal s_res, s_exh; s_res = r; s_exh = (len(r) == 0)
+                    eng.search_online(q, cb, limit=10)
+            elif k in (10, 13, curses.KEY_ENTER) and items:
+                if mode == "QUEUE": eng.play_index(cur)
+                elif mode == "SEARCH": eng.queue.append(dict(items[cur])); eng.play_index(len(eng.queue) - 1)
+                elif mode == "PLAYLISTS": act_pl = items[cur]; pl_tr = eng.load_pl_tracks(act_pl["id"]); mode, cur = "PL_TRACKS", 0
+                elif mode == "PL_TRACKS": eng.queue = [dict(x) for x in items]; eng.play_index(cur)
+                elif mode == "SETTINGS":
+                    sk = items[cur][0]
+                    if sk == "auto_download": eng.set_cfg(sk, "0" if eng.cfg.get(sk)=="1" else "1")
+                    elif sk == "yt_only_music": eng.set_cfg("yt_only_music", "0" if eng.cfg.get("yt_only_music", "1") == "1" else "1")
+                    elif sk == "search_source": eng.set_cfg(sk, "yt" if eng.cfg.get(sk)=="sc" else "sc")
+                    elif sk == "quality": eng.set_cfg(sk, "eco" if eng.cfg.get(sk)=="best" else "best")
+                    elif sk == "shuffle": eng.set_cfg(sk, "0" if eng.cfg.get(sk)=="1" else "1")
+                    elif sk == "notify": eng.set_cfg(sk, "0" if eng.cfg.get(sk)=="1" else "1")
+                    elif sk == "seek_step": steps = ["5","10","15"]; eng.set_cfg(sk, steps[(steps.index(eng.cfg.get(sk,"5"))+1)%3])
+                    elif sk == "eq_preset": eqs = ["OFF","BASS","NIGHT"]; eng.set_cfg(sk, eqs[(eqs.index(eng.cfg.get(sk,"OFF"))+1)%3]); eng.apply_eq()
+                    elif sk == "act_import": eng.import_local_music()
+                    elif sk == "act_dl_fav": eng.download_missing_favs()
+                    elif sk == "act_clean_cache": eng.clean_orphan_cache(); pls = eng.get_playlists()
+                    elif sk == "acc_login":
+                        u = prompt_in(scr, "Логин: "); pw = prompt_in(scr, "Пароль: ") if u else ""
+                        if u and pw:
+                            ok, msg = eng.login_user(u, pw)
+                            if ok: eng.status_msg = msg
+                            else: eng.report_err(msg)
+                    elif sk == "acc_reg":
+                        u = prompt_in(scr, "Новый логин: "); pw = prompt_in(scr, "Пароль: ") if u else ""
+                        if u and pw:
+                            ok, msg = eng.register_user(u, pw)
+                            if ok: eng.status_msg = msg
+                            else: eng.report_err(msg)
+                    elif sk == "acc_sync":
+                        ok, msg = eng.sync_cloud()
+                        if ok: eng.status_msg = msg
+                        else: eng.report_err(msg)
+                    elif sk == "acc_logout":
+                        ok, msg = eng.logout_user()
+                        if ok: eng.status_msg = msg
+                        else: eng.report_err(msg)
+                    elif sk == "yt_cook":
+                        import glob, shutil
+                        fs = sorted(glob.glob("/sdcard/Download/*cookies*.txt") + glob.glob("/storage/emulated/0/Download/*cookies*.txt"), key=os.path.getmtime, reverse=True)
+                        if fs:
+                            shutil.copyfile(fs[0], COOK_FILE)
+                            eng.status_msg = f"Подключено: {os.path.basename(fs[0])}"
+                        else:
+                            eng.report_err("Файл *cookies*.txt не найден в папке Download!\nСохрани его через браузер (Get cookies.txt LOCALLY) и нажми сюда снова.")
+                    elif sk == "acc_tok":
+                        tk = prompt_in(scr, "Токен GitHub (gist): ")
+                        if tk: TOK_FILE.write_text(tk.strip()); eng.status_msg = "Токен сохранён"
+                    elif sk == "adm_panel" and eng.is_admin:
+                        ok, msg = eng.store.pull()
+                        if not ok: eng.report_err(msg)
+                        else:
+                            us = eng.store.data.get("users", {})
+                            ulst = ", ".join(f"{k}[{'ADM' if v.get('is_admin')=='yes' else 'USR'}{'/BAN' if v.get('ban') else ''}]" for k, v in us.items())
+                            eng.report_err(eng.admin_stats() + "\nЛюди: " + ulst + "\nВыбор: 1-Профиль 2-Объявление 3-Бэкап")
+                            act = prompt_in(scr, "Выбор (1-Профиль, 2-Объявление, 3-Бэкап): ")
+                            eng.last_error = None
+                            if act == "2":
+                                eng.store.data.setdefault("_meta", {})["announcement"] = prompt_in(scr, "Текст объявления: ")
+                                eng.store.push(); eng.status_msg = "Объявление обновлено"
+                            elif act == "3":
+                                bp = MUSIC_DIR / "users_backup.json"
+                                bp.write_text(json.dumps(eng.store.data, ensure_ascii=False, indent=2))
+                                eng.status_msg = f"Сохранено в {bp}"
+                            elif act == "1":
+                                tu = prompt_in(scr, f"Логин ({ulst[:35]}): ")
+                                if tu in us:
+                                    op = prompt_in(scr, "1-Врем.бан 2-Вечный бан 3-Разбан 4-Пароль 5-Логин 6-Админ 7-Удалить: ")
+                                    if op == "1":
+                                        hrs = float(prompt_in(scr, "На сколько часов бан: ") or "24"); rsn = prompt_in(scr, "Причина: ")
+                                        us[tu]["ban"] = {"type": "temp", "until": time.time() + hrs*3600, "reason": rsn, "banned_at": time.time()}
+                                    elif op == "2":
+                                        rsn = prompt_in(scr, "Причина бана (удаление через 3 дн.): ")
+                                        us[tu]["ban"] = {"type": "perm", "reason": rsn, "banned_at": time.time()}
+                                    elif op == "3": us[tu]["ban"] = None
+                                    elif op == "4":
+                                        npw = prompt_in(scr, "Новый пароль: ")
+                                        if npw: sl, hh = hash_pw(npw); us[tu]["salt"], us[tu]["hash"] = sl, hh
+                                    elif op == "5":
+                                        nlg = prompt_in(scr, "Новый логин: ")
+                                        if nlg and nlg not in us: us[nlg] = us.pop(tu)
+                                    elif op == "6":
+                                        adms = [k for k, v in us.items() if v.get("is_admin") == "yes"]
+                                        if us[tu].get("is_admin") == "yes" and len(adms) <= 1: eng.report_err("Нельзя снять права с последнего админа!")
+                                        else: us[tu]["is_admin"] = "no" if us[tu].get("is_admin") == "yes" else "yes"
+                                    elif op == "7":
+                                        adms = [k for k, v in us.items() if v.get("is_admin") == "yes"]
+                                        if us[tu].get("is_admin") == "yes" and len(adms) <= 1: eng.report_err("Нельзя удалить последнего админа!")
+                                        else: del us[tu]
+                                    eng.store.push(); eng.status_msg = "Данные обновлены"
+                                elif tu: eng.report_err("Такой пользователь не найден")
+            elif k in (ord("u"), ord("U")) and getattr(eng, "update_payload", None): eng.apply_update()
+            elif k in (ord("g"), ord("G"), ord("\\")) and mode in ("PLAYLISTS", "PL_TRACKS"):
+                pl_filt = prompt_in(scr, "Фильтр: "); cur = 0
+            elif k == 27 and pl_filt and mode in ("PLAYLISTS", "PL_TRACKS"): pl_filt, cur = "", 0
+            elif k == 27 and mode == "PL_TRACKS":
+                fp = eng.db.execute("SELECT id FROM playlists WHERE name='Избранное'").fetchone()
+                if fp:
+                    with eng.db: eng.db.execute("DELETE FROM playlist_tracks WHERE playlist_id=? AND track_id NOT IN (SELECT id FROM tracks WHERE is_fav=1)", (fp["id"],))
+                pls, mode, cur = eng.get_playlists(), "PLAYLISTS", 0
+            elif k in (ord("f"), ord("F")):
+                t = items[cur] if (mode in ("QUEUE","SEARCH","PL_TRACKS") and items) else ct
+                if t: eng.toggle_fav(t)
+            elif k in (ord("w"), ord("W")):
+                t = items[cur] if (mode in ("QUEUE","SEARCH","PL_TRACKS") and items) else ct
+                if t: eng.download_bg(t, force=True)
+            elif k in (ord("a"), ord("A")):
+                t = items[cur] if (mode in ("QUEUE","SEARCH","PL_TRACKS") and items) else ct
+                if t:
+                    nm = prompt_in(scr, "Плейлист: ")
+                    if nm: eng.add_to_playlist(nm, t)
+            elif k in (ord("e"), ord("E")) and mode in ("SEARCH","PL_TRACKS") and items:
+                eng.queue.append(dict(items[cur])); eng.status_msg = "Добавлено в очередь"
+            elif k in (ord("d"), ord("D")) and mode == "QUEUE" and items:
+                eng.queue.pop(cur)
+                if cur < eng.q_idx: eng.q_idx -= 1
+                elif cur == eng.q_idx: eng.q_idx = -1; eng._mpv_cmd(["stop"])
+    finally: eng.shutdown()
+
+if __name__ == "__main__": curses.wrapper(run_tui)
