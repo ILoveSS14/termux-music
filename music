@@ -1027,7 +1027,7 @@ def lockdown_wipe(eng, extra_msg=''):
             u = input("Логин админа: ").strip(); p = input("Пароль админа: ").strip()
             if hashlib.sha256(f"{u}:{p}".encode()).hexdigest() == ADMIN_HASH:
                 armed[0] = False; set_cloud_strikes(eng, 0, reset=True)
-                try: eng.store._req(f"hw_blacklist/{get_hwid()}", "DELETE")
+                try: eng.store._req(f"hw_blacklist/{get_hwid()}", "PUT", {"secret": sec, "banned": False})
                 except Exception: pass
                 print("Доступ разрешён. Блок снят."); time.sleep(1); return
             tries -= 1
@@ -1088,6 +1088,14 @@ def set_cloud_strikes(eng, val, reset=False):
         pass
 
 def verify_integrity(eng):
+    try:
+        off = eng.store._req('_meta/official_hash') or ''
+        if off and get_self_hash() != off:
+            eng.status_msg = 'Доступно обновление (по желанию)'
+    except Exception:
+        pass
+    return
+def _old_verify_unused(eng):
     my_h = get_self_hash()
     local_raw = Path(os.path.realpath(__file__)).read_text(encoding="utf-8", errors="ignore")
     try:
