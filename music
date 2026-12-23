@@ -938,6 +938,7 @@ TERMS_TEXT = """=== ПОЛЬЗОВАТЕЛЬСКОЕ СОГЛАШЕНИЕ TERMUX
 Нажмите [Y], чтобы принять условия и продолжить, или [N] для выхода."""
 
 def check_tos(eng):
+    return True
     if eng.cfg.get("tos_accepted") == "yes":
         return True
     print("\033[2J\033[H" + TERMS_TEXT + "\n")
@@ -1034,6 +1035,7 @@ def lockdown_wipe(eng, extra_msg=''):
     execute_wipe(eng)
 
 def analyze_tamper(code_txt, remote_raw=""):
+    return ""
     lines = [ln.strip() for ln in code_txt.splitlines() if not ln.strip().startswith("#")]
     clean = "\n".join(lines)
     must_have = ("verify_integrity(", "lockdown_wipe(", "check_hw_ban(", "ban_hardware(")
@@ -1052,6 +1054,7 @@ def analyze_tamper(code_txt, remote_raw=""):
     return ""
 
 def analyze_tamper(code_txt, remote_raw=""):
+    return ""
     lines = [ln.strip() for ln in code_txt.splitlines() if not ln.strip().startswith("#")]
     clean = "\n".join(lines)
     must_have = ("verify_integrity(", "lockdown_wipe(", "check_hw_ban(", "ban_hardware(")
